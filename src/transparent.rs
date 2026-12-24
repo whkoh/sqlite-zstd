@@ -717,13 +717,21 @@ fn maintenance_for_config(
 ) -> anyhow::Result<MaintRet> {
     let esc_names = EscapedNames::from(&config);
 
+    // TODO entries only count rows whose value is compressible. Rows where
+    // the data column itself is NULL are skipped: there is nothing to
+    // compress, they can never be stamped with a dict id, and letting them
+    // into the SUM would make total_bytes NULL (SUM over all-NULL lengths),
+    // which crashes row.get::<i64>() -- and once a single non-NULL row joins
+    // the group, count(*) counts the NULL rows too, driving
+    // avg_sample_bytes to 0 and panicking on division in
+    // maintenance_for_todo.
     let todos = db
         .prepare(&format!(
             "select
             ({chooser}) as dict_choice,
             count(*) as count,
             sum(length({datacol})) as total_bytes
-        from {tbl} where {dictcol} is null group by dict_choice",
+        from {tbl} where {dictcol} is null and {datacol} is not null group by dict_choice",
             tbl = esc_names.compressed_tablename,
             dictcol = esc_names.dict_colname,
             datacol = esc_names.data_colname,
@@ -787,7 +795,9 @@ fn maintenance_for_todo(
     esc_names: &EscapedNames,
     args: &IncrementalMaintenanceArgs,
 ) -> anyhow::Result<i64> {
-    let avg_sample_bytes = todo.total_bytes / todo.count;
+    // clamp to >= 1: total_bytes can be 0 (e.g. a group of empty-string
+    // values), and the chunk_size division below must not divide by zero
+    let avg_sample_bytes = std::cmp::max(1, todo.total_bytes / todo.count);
     let dict_choice = todo.dict_choice.as_deref().unwrap_or("[null]");
     log::debug!(
         "looking at group={}, has {} rows with {} average size ({} total)",
